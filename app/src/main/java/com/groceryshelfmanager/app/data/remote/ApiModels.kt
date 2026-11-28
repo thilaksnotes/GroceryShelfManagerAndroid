@@ -28,7 +28,9 @@ data class CloudHiddenItem(
     val itemId: String,
     val name: String,
     val category: String = "",
-    val hiddenAt: String = ""
+    val hiddenAt: String = "",
+    // Supplied by Apps Script getInitialData() for restoring a hidden item's shelf records.
+    val statusBackupJson: String = "[]"
 )
 
 data class PendingOperation(
@@ -39,7 +41,6 @@ data class PendingOperation(
     val createdAt: Long,
     val status: String = "PENDING"
 )
-
 
 data class AndroidSyncRequest(val operations: List<PendingOperation>)
 data class SyncOperationResult(val operationId: String, val success: Boolean, val error: String = "")

@@ -1,0 +1,13 @@
+.gradle/
+**/build/
+*.apk
+*.aab
+*.dex
+*.class
+local.properties
+.idea/caches/
+.idea/shelf/
+.idea/workspace.xml
+
+# Release build outputs
+app/release/

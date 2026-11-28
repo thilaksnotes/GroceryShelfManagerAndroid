@@ -15,6 +15,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -135,6 +136,22 @@ class GroceryViewModel(private val repository: GroceryRepository) : ViewModel() 
         }
     }
 
+    fun restoreFromCloud() {
+        if (syncing || loading || saving) return
+        viewModelScope.launch {
+            syncing = true
+            try {
+                val result = repository.restoreFromGoogleSheets()
+                lastSyncAt = result.restoredAt
+                message = "Restore complete: ${result.activeItems} active items, ${result.hiddenItems} hidden items and ${result.locations} locations downloaded."
+            } catch (e: Exception) {
+                message = "Restore failed. Local data was not intentionally cleared: ${e.message ?: "Unknown error"}"
+            } finally {
+                syncing = false
+            }
+        }
+    }
+
     fun refreshInitialData() {
         if (loading) return
         viewModelScope.launch {
@@ -219,6 +236,8 @@ private fun GroceryHome(vm: GroceryViewModel) {
     val dashboard by vm.dashboard.collectAsState()
     val data by vm.shelfData.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showRestoreConfirmation by remember { mutableStateOf(false) }
+    var expiryWatchExpanded by remember { mutableStateOf(true) }
     var shelfSearch by remember { mutableStateOf("") }
     var presentSearch by remember { mutableStateOf("") }
     var presentLocation by remember { mutableStateOf("All locations") }
@@ -263,6 +282,32 @@ private fun GroceryHome(vm: GroceryViewModel) {
         if (vm.message.isNotBlank() && vm.message != "Preparing local grocery database…") {
             snackbarHostState.showSnackbar(vm.message)
         }
+    }
+
+    if (showRestoreConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showRestoreConfirmation = false },
+            title = { Text("Restore from Google Sheets?") },
+            text = {
+                Text(
+                    "This downloads the cloud copy and replaces the app's local inventory, " +
+                        "including shelf statuses and hidden-item restore details. " +
+                        "Any unsynced Android changes must be synced first. " +
+                        "Nothing will be uploaded during this restore."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRestoreConfirmation = false
+                        vm.restoreFromCloud()
+                    }
+                ) { Text("Restore from Sheets") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestoreConfirmation = false }) { Text("Cancel") }
+            }
+        )
     }
 
     Scaffold(snackbarHost = { SnackbarHost(hostState = snackbarHostState) }, topBar = {
@@ -335,6 +380,15 @@ private fun GroceryHome(vm: GroceryViewModel) {
                                     Text("Sync Now")
                                 }
                             }
+                            OutlinedButton(
+                                onClick = { showRestoreConfirmation = true },
+                                enabled = !vm.syncing && !vm.loading && !vm.saving
+                            ) {
+                                Text("Restore")
+                            }
+                            TextButton(onClick = { expiryWatchExpanded = !expiryWatchExpanded }) {
+                                Text(if (expiryWatchExpanded) "Hide" else "Show")
+                            }
                         }
                         Text(
                             "Last sync: " + if (vm.lastSyncAt > 0L)
@@ -343,22 +397,24 @@ private fun GroceryHome(vm: GroceryViewModel) {
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        HorizontalDivider()
-                        Text("Already expired · ${expiryRows.count { it.third < 0 }}", style = MaterialTheme.typography.labelLarge, color = Color(0xFF9B403A))
-                        if (expiredRows.isEmpty()) {
-                            Text("No expired items", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            expiredRows.forEach { (name, location, days) ->
-                                Text("$name · $location · ${-days} day(s) overdue", style = MaterialTheme.typography.bodySmall)
+                        if (expiryWatchExpanded) {
+                            HorizontalDivider()
+                            Text("Already expired · ${expiryRows.count { it.third < 0 }}", style = MaterialTheme.typography.labelLarge, color = Color(0xFF9B403A))
+                            if (expiredRows.isEmpty()) {
+                                Text("No expired items", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                expiredRows.forEach { (name, location, days) ->
+                                    Text("$name · $location · ${-days} day(s) overdue", style = MaterialTheme.typography.bodySmall)
+                                }
                             }
-                        }
-                        HorizontalDivider()
-                        Text("To be expired · ${expiryRows.count { it.third in 0..30 }}", style = MaterialTheme.typography.labelLarge, color = Color(0xFF93621D))
-                        if (upcomingRows.isEmpty()) {
-                            Text("No items expiring in the next 30 days", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            upcomingRows.forEach { (name, location, days) ->
-                                Text("$name · $location · ${if (days == 0) "expires today" else "$days day(s) left"}", style = MaterialTheme.typography.bodySmall)
+                            HorizontalDivider()
+                            Text("To be expired · ${expiryRows.count { it.third in 0..30 }}", style = MaterialTheme.typography.labelLarge, color = Color(0xFF93621D))
+                            if (upcomingRows.isEmpty()) {
+                                Text("No items expiring in the next 30 days", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                upcomingRows.forEach { (name, location, days) ->
+                                    Text("$name · $location · ${if (days == 0) "expires today" else "$days day(s) left"}", style = MaterialTheme.typography.bodySmall)
+                                }
                             }
                         }
                     }
@@ -375,12 +431,60 @@ private fun GroceryHome(vm: GroceryViewModel) {
                                 OutlinedTextField(
                                     value = shelfSearch,
                                     onValueChange = { shelfSearch = it },
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().onFocusChanged { focusState ->
+                                        if (focusState.isFocused) expiryWatchExpanded = false
+                                    },
                                     label = { Text("Search items") },
                                     placeholder = { Text("Type an item name") },
                                     singleLine = true
                                 )
                                 Text("${shelfItems.size} matching item(s)", style = MaterialTheme.typography.labelLarge)
+                                Button(
+                                    onClick = {
+                                        val changes = mutableListOf<ShelfReviewChange>()
+                                        data.items.forEach { item ->
+                                            val draft = drafts[item.itemId] ?: ShelfDraft("", "")
+                                            val currentPresent = data.statuses.filter {
+                                                it.itemId == item.itemId && it.present
+                                            }
+
+                                            currentPresent.filter { it.location != draft.location }.forEach { old ->
+                                                changes.add(
+                                                    ShelfReviewChange(
+                                                        itemId = item.itemId,
+                                                        location = old.location,
+                                                        present = false,
+                                                        expiryDate = ExpiryDate.toDisplay(old.expiryDate)
+                                                    )
+                                                )
+                                            }
+
+                                            if (draft.location.isNotBlank()) {
+                                                val selectedStatus = data.statuses.firstOrNull {
+                                                    it.itemId == item.itemId && it.location == draft.location
+                                                }
+                                                val newExpiry = ExpiryDate.toStorage(draft.expiryDate)
+                                                val oldExpiry = selectedStatus?.expiryDate.orEmpty()
+                                                if (selectedStatus == null || !selectedStatus.present || oldExpiry != newExpiry) {
+                                                    changes.add(
+                                                        ShelfReviewChange(
+                                                            itemId = item.itemId,
+                                                            location = draft.location,
+                                                            present = true,
+                                                            expiryDate = draft.expiryDate
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        vm.saveReview(changes)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    enabled = !vm.saving && data.items.isNotEmpty()
+                                ) {
+                                    if (vm.saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    else Text("Save Shelf Updates")
+                                }
                             }
                         }
                     }
@@ -402,56 +506,6 @@ private fun GroceryHome(vm: GroceryViewModel) {
                                     drafts[item.itemId] = draft.copy(expiryDate = date)
                                 }
                             )
-                        }
-                        item {
-                            Button(
-                                onClick = {
-                                    val changes = mutableListOf<ShelfReviewChange>()
-                                    data.items.forEach { item ->
-                                        val draft = drafts[item.itemId] ?: ShelfDraft("", "")
-                                        val currentPresent = data.statuses.filter {
-                                            it.itemId == item.itemId && it.present
-                                        }
-
-                                        // Moving an item clears only its old present rack row(s),
-                                        // preserving their expiry values, then marks the chosen rack present.
-                                        currentPresent.filter { it.location != draft.location }.forEach { old ->
-                                            changes.add(
-                                                ShelfReviewChange(
-                                                    itemId = item.itemId,
-                                                    location = old.location,
-                                                    present = false,
-                                                    expiryDate = ExpiryDate.toDisplay(old.expiryDate)
-                                                )
-                                            )
-                                        }
-
-                                        if (draft.location.isNotBlank()) {
-                                            val selectedStatus = data.statuses.firstOrNull {
-                                                it.itemId == item.itemId && it.location == draft.location
-                                            }
-                                            val newExpiry = ExpiryDate.toStorage(draft.expiryDate)
-                                            val oldExpiry = selectedStatus?.expiryDate.orEmpty()
-                                            if (selectedStatus == null || !selectedStatus.present || oldExpiry != newExpiry) {
-                                                changes.add(
-                                                    ShelfReviewChange(
-                                                        itemId = item.itemId,
-                                                        location = draft.location,
-                                                        present = true,
-                                                        expiryDate = draft.expiryDate
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                    vm.saveReview(changes)
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !vm.saving && data.items.isNotEmpty()
-                            ) {
-                                if (vm.saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                else Text("Save Shelf Updates")
-                            }
                         }
                     }
                 }
@@ -475,13 +529,30 @@ private fun GroceryHome(vm: GroceryViewModel) {
                     }
                     if (presentItems.isEmpty()) item { Text("No present items match this filter.", modifier = Modifier.padding(12.dp)) }
                     items(presentItems, key = { it.second.itemId + it.second.location }) { (item, status) ->
-                        Card(colors = CardDefaults.cardColors(containerColor = GroceryPalette.blueTile)) {
+                        val expiryDays = status.expiryDate.takeIf { it.isNotBlank() }?.let { raw ->
+                            runCatching {
+                                java.time.temporal.ChronoUnit.DAYS.between(
+                                    java.time.LocalDate.now(),
+                                    java.time.LocalDate.parse(raw)
+                                ).toInt()
+                            }.getOrNull()
+                        }
+                        val expired = expiryDays != null && expiryDays < 0
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (expired) GroceryPalette.roseTile else GroceryPalette.blueTile
+                            )
+                        ) {
                             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(item.name, style = MaterialTheme.typography.titleMedium)
                                 Text(status.location, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 if (status.expiryDate.isNotBlank()) {
-                                    val days = runCatching { java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.now(), java.time.LocalDate.parse(status.expiryDate)).toInt() }.getOrNull()
-                                    Text("Expiry: ${ExpiryDate.toDisplay(status.expiryDate)}" + (days?.let { " · ${if (it < 0) "${-it} days expired" else "$it days remaining" }" } ?: ""), style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        "Expiry: ${ExpiryDate.toDisplay(status.expiryDate)}" +
+                                            (expiryDays?.let { " · ${if (it < 0) "${-it} days expired" else "$it days remaining" }" } ?: ""),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (expired) Color(0xFF9B403A) else MaterialTheme.colorScheme.onSurface
+                                    )
                                 }
                             }
                         }

@@ -147,9 +147,55 @@ class GroceryRepository(
     private suspend fun replaceFromSnapshot(snapshot: com.groceryshelfmanager.app.data.remote.CloudSnapshot) {
         val items = snapshot.items.map { ItemEntity(it.itemId, it.name, it.category) }
         val statuses = snapshot.statuses.map { ShelfStatusEntity(it.itemId, it.location, it.present, it.expiryDate) }
-        val hidden = snapshot.hiddenItems.map { HiddenItemEntity(it.itemId, it.name, it.category, it.hiddenAt) }
+        val hidden = snapshot.hiddenItems.map {
+            HiddenItemEntity(it.itemId, it.name, it.category, it.hiddenAt, it.statusBackupJson.orEmpty().ifBlank { "[]" })
+        }
         val locations = snapshot.locations.mapIndexed { index, name -> StorageLocationEntity(name, index) }
         database.withTransaction { dao.replaceCloudSnapshot(items, statuses, hidden, locations) }
+    }
+
+
+    /**
+     * Explicit full restore from Google Sheets.
+     * Never uploads local data and refuses to overwrite any unsynced Android changes.
+     */
+    suspend fun restoreFromGoogleSheets(): RestoreSummary {
+        if (dao.pendingCount() > 0) {
+            throw IllegalStateException(
+                "There are unsynced Android changes. Sync them first, or resolve them before restoring."
+            )
+        }
+
+        val snapshot = api.fetchSnapshot()
+        if (snapshot.locations.isEmpty()) {
+            throw IllegalStateException(
+                "The cloud response contains no storage locations. Local data was not changed."
+            )
+        }
+
+        val items = snapshot.items.map { ItemEntity(it.itemId, it.name, it.category) }
+        val statuses = snapshot.statuses.map {
+            ShelfStatusEntity(it.itemId, it.location, it.present, it.expiryDate)
+        }
+        val hidden = snapshot.hiddenItems.map {
+            HiddenItemEntity(it.itemId, it.name, it.category, it.hiddenAt, it.statusBackupJson.orEmpty().ifBlank { "[]" })
+        }
+        val locations = snapshot.locations.mapIndexed { index, name ->
+            StorageLocationEntity(name, index)
+        }
+
+        // The DAO checks the pending queue again inside the same Room transaction
+        // that replaces the local snapshot, preventing a race with newly queued edits.
+        val replaced = dao.replaceCloudSnapshotIfNoPending(items, statuses, hidden, locations)
+        if (!replaced) {
+            throw IllegalStateException(
+                "A local change was added while restoring. No cloud data was applied; sync first and retry."
+            )
+        }
+
+        val syncedAt = System.currentTimeMillis()
+        preferences.edit().putLong("last_sync_at", syncedAt).apply()
+        return RestoreSummary(items.size, statuses.size, hidden.size, locations.size, syncedAt)
     }
 
     // First-run bootstrap only. Later cloud refreshes will be coordinated with the pending queue.
@@ -157,7 +203,9 @@ class GroceryRepository(
         val snapshot = api.fetchSnapshot()
         val items = snapshot.items.map { ItemEntity(it.itemId, it.name, it.category) }
         val statuses = snapshot.statuses.map { ShelfStatusEntity(it.itemId, it.location, it.present, it.expiryDate) }
-        val hidden = snapshot.hiddenItems.map { HiddenItemEntity(it.itemId, it.name, it.category, it.hiddenAt) }
+        val hidden = snapshot.hiddenItems.map {
+            HiddenItemEntity(it.itemId, it.name, it.category, it.hiddenAt, it.statusBackupJson.orEmpty().ifBlank { "[]" })
+        }
         val locations = snapshot.locations.mapIndexed { index, name -> StorageLocationEntity(name, index) }
         database.withTransaction {
             // Never overwrite a local working copy or pending edits during a later app launch.
@@ -216,3 +264,5 @@ data class DashboardData(
     val locationCount: Int = 0,
     val pendingCount: Int = 0
 )
+
+data class RestoreSummary(val activeItems: Int, val shelfStatuses: Int, val hiddenItems: Int, val locations: Int, val restoredAt: Long)

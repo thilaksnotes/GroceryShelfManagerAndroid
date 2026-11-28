@@ -75,4 +75,16 @@ abstract class GroceryDao {
         clearItems(); clearStatuses(); clearHidden(); clearLocations()
         insertItems(items); insertStatuses(statuses); insertHidden(hidden); insertLocations(locations)
     }
+
+    /** Full restore is allowed only when there are no unsynced local operations. */
+    @Transaction
+    open suspend fun replaceCloudSnapshotIfNoPending(
+        items: List<ItemEntity>, statuses: List<ShelfStatusEntity>,
+        hidden: List<HiddenItemEntity>, locations: List<StorageLocationEntity>
+    ): Boolean {
+        if (pendingCount() > 0) return false
+        clearItems(); clearStatuses(); clearHidden(); clearLocations()
+        insertItems(items); insertStatuses(statuses); insertHidden(hidden); insertLocations(locations)
+        return true
+    }
 }
